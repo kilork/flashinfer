@@ -46,3 +46,25 @@ full runtime + 8-rank EP build.
 ## Milestone 2 (later): EP MoE path in hyperflare-recipes ergo
 Replace route_all_reduce with: router -> a2a dispatch -> local expert GEMM (kernels already
 support expert_begin/expert_end/expert_map) -> a2a combine. Recipe change, not a knob.
+
+## Milestone 2 design update (2026-12-11): ergo EP does NOT use the fixed-shape a2a
+
+Investigation of vLLM's `--all2all-backend allgather_reducescatter` shows EP dispatch is
+NOT per-token variable all-to-all. It is: allgather all tokens to every rank -> each rank
+computes its expert SUBSET for all tokens -> reduce-scatter the results. FLARE/b12x already
+has both primitives over RoCE (`_allgather_cute`, `_scatter_gather_cute`), and the ergo
+recipe already uses `create_all_gather_runtime` for vocab + embedding collectives.
+
+So the milestone-1 fixed-shape a2a is **not** the building block ergo EP needs. ergo EP
+should replace `route_all_reduce` (top_k*hidden = 73728 vals/token/layer, the prefill
+ceiling) with allgather-tokens (hidden = 8192) + reduce-scatter (hidden = 8192) ~= 16384
+vals/token, ~4.5x less RoCE traffic.
+
+ergo expert loading supports the EP subset: `prefixes = tuple(f"{prefix}.experts.{i}" for
+i in range(count))` with count a parameter, so 32-of-256 prefixes per rank load. b12x
+fused_moe has weight_E (local) != route_E (global) + global_to_local_expert for subsets.
+
+Milestone 2 is therefore a substantial ergo recipe rewrite (weight loading + MoE forward +
+collectives), not a tuning knob. The milestone-1 a2a remains a validated general RoCE
+primitive and the proof that per-peer slice dispatch works on this fabric, but ergo EP
+takes the allgather/reduce-scatter path instead.
