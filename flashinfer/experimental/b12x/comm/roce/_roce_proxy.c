@@ -225,6 +225,7 @@ static inline volatile uint32_t* ctrl_u32(volatile uint8_t* ctrl, size_t offset)
 #define KIND_RING_RS 7
 #define KIND_RING_AG 8
 #define KIND_RING_RSAG 9
+#define KIND_A2A 10
 // Two-step ring direct writes signal 1 in RING2_SIGNAL_STRIDE ops per (HCA, peer)
 // QP. Capping signaled outstanding ops at RING2_MAX_OUTSTANDING keeps at most
 // RING2_MAX_OUTSTANDING * RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_STRIDE - 1) * 2
@@ -1508,6 +1509,38 @@ static int drain_all(roce_ctx_t* c) {
 // Post one-shot op seq to every peer: the whole payload, one stripe plus its flag
 // write per rail, each on the HCA routed to that peer for the rail. Post relayed
 // multi-hop peers first so the critical-path hop starts earliest on a ring.
+// All-to-all dispatch (POC): the send region holds [world, slice]; slice[p] is the
+// payload destined for peer p. Post send[p*slice] to each peer's recv[rank][slot].
+// Mirrors post_op but sources a per-peer slice instead of broadcasting one buffer.
+// The receive side is unchanged from one-shot: peer p stores our slice in its
+// recv[rank][slot] and waits on flag[rank][slot][rail].
+static int post_a2a_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes) {
+  if (nbytes == 0 || nbytes % 16 != 0 || nbytes > c->slot_bytes || nbytes % (uint32_t)c->world != 0) {
+    snprintf(c->err, sizeof(c->err),
+             "RoCE all-to-all payload must be a positive multiple of 16 and world bytes within "
+             "the slot, got %u", nbytes);
+    return -1;
+  }
+  uint32_t slice = nbytes / (uint32_t)c->world;
+  uint32_t slot = seq & 1u;
+  const uint8_t* send_base = c->region + c->send_off + (size_t)slot * c->slot_bytes;
+  uint64_t remote_off = c->recv_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * c->slot_bytes;
+  uint64_t flag_off = c->flag_off + ((uint64_t)c->rank * ROCE_SLOTS + slot) * (uint64_t)c->n_rail *
+                                        ROCE_FLAG_STRIDE;
+  // Rotate destination order by rank so each step forms a 1:1 permutation across peers.
+  for (int step = 1; step < c->world; step++) {
+    int p = (c->rank + step) % c->world;
+    // Slice destined for peer p lives at send_base + p*slice.
+    int rc = post_striped(c, p, send_base + (size_t)p * slice, remote_off, slice / 16, flag_off,
+                          seq, 0);
+    if (rc != 0) {
+      return -1;
+    }
+  }
+  c->ops_posted += 1;
+  return drain_all(c);
+}
+
 static int post_op(roce_ctx_t* c, uint64_t seq, uint32_t nbytes) {
   if (nbytes == 0 || nbytes % 16 != 0 || nbytes > c->slot_bytes) {
     snprintf(c->err, sizeof(c->err),
@@ -2425,6 +2458,8 @@ static void* proxy_main(void* arg) {
       int rc;
       if (kind == KIND_ONESHOT) {
         rc = post_op(c, s, nbytes);
+      } else if (kind == KIND_A2A) {
+        rc = post_a2a_op(c, s, nbytes);
       } else if (kind == KIND_RING2_STEP1) {
         rc = post_ring2_step(c, s, nbytes, 0);
       } else if (kind == KIND_RING2_STEP2) {
