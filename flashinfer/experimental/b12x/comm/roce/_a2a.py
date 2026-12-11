@@ -89,7 +89,7 @@ def get_launcher(
             int(size_packs), int(nbytes), int(recv_base), int(flag_base),
             int(send_base), int(ctrl_base), int(slot_bytes), int(epoch_address),
             int(stage_counter_address), int(tail_counter_address),
-            int(poison_address), int(spin_limit),
+            int(poison_address), int(spin_limit), int(grid_x), launch_stream,
         )
 
     return run

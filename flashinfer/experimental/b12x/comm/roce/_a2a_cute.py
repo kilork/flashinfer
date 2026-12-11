@@ -21,6 +21,7 @@ from cutlass import Int32, Int64, Uint32, Uint64
 from flashinfer.experimental.b12x.comm.roce._cute_intrinsics import (
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
+    ld_global_v4_u32,
     ld_relaxed_sys_v4_u32,
     st_global_v4_u32,
     fence_sc_sys,
@@ -170,14 +171,25 @@ class RoceAllToAllDispatch:
             if failed == Uint64(0):
                 # 4. copy each peer's received slice from recv[peer][slot] into
                 #    output row `peer` (no arithmetic; pure exchange).
-                copy_index = index
-                while copy_index < size_packs:
-                    offset = Int64(copy_index) * Int64(PACK_BYTES)
-                    peer = Int64(copy_index) // (size_packs // Int32(self._world_size))
-                    peer_slot = recv_base + (peer * Int64(self._slots) + slot) * slot_bytes
-                    words = ld_relaxed_sys_v4_u32(peer_slot + offset)
-                    st_global_v4_u32(output_base + offset, words[0], words[1], words[2], words[3])
-                    copy_index += stride
+                packs_per_peer = size_packs // Int32(self._world_size)
+                # Own row is local: the proxy never sends to self, copy input -> output.
+                self_begin = Int64(self._rank) * packs_per_peer
+                self_index = index
+                while self_index < packs_per_peer:
+                    src_off = (self_begin + Int64(self_index)) * Int64(PACK_BYTES)
+                    words = ld_global_v4_u32(input_base + src_off)
+                    st_global_v4_u32(output_base + src_off, words[0], words[1], words[2], words[3])
+                    self_index += stride
+                # Peer rows: copy each peer's received slice from recv[peer][slot].
+                peer_index = index
+                while peer_index < size_packs:
+                    peer = Int64(peer_index) // packs_per_peer
+                    if peer != Int64(self._rank):
+                        lane = Int64(peer_index) - peer * packs_per_peer
+                        peer_slot = recv_base + (peer * Int64(self._slots) + slot) * slot_bytes
+                        words = ld_relaxed_sys_v4_u32(peer_slot + lane * Int64(PACK_BYTES))
+                        st_global_v4_u32(output_base + Int64(peer_index) * Int64(PACK_BYTES), words[0], words[1], words[2], words[3])
+                    peer_index += stride
 
             # 5. the last block to finish publishes the next epoch.
             fence_sc_gpu()
