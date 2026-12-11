@@ -14,12 +14,15 @@ and writes the all-to-all kind word. See EP-A2A-DESIGN.md.
 from __future__ import annotations
 
 import cutlass
-from cutlass import Int32, Int64, Uint32, Uint64, cuda
 import cutlass.cute as cute
+import cuda.bindings.driver as cuda
+from cutlass import Int32, Int64, Uint32, Uint64
 
 from flashinfer.experimental.b12x.comm.roce._cute_intrinsics import (
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
+    ld_relaxed_sys_v4_u32,
+    st_global_v4_u32,
     fence_sc_sys,
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_u64,
